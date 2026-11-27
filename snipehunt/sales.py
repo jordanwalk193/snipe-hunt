@@ -96,7 +96,7 @@ def _due(con, now: float) -> list:
     """Closed auctions first, then listings from before end times were kept, then
     Buy It Nows that have dropped out of the search."""
     return con.execute(
-        "SELECT item_id, title, shipping FROM seen WHERE closed_at IS NULL"
+        "SELECT item_id, title, shipping, sold_qty FROM seen WHERE closed_at IS NULL"
         " AND (tracked IS NULL OR tracked=1) AND ("
         " (is_auction=1 AND end_ts IS NOT NULL AND end_ts<?)"
         " OR (is_auction IS NULL AND last_seen<?)"
@@ -115,27 +115,38 @@ def _shipping(raw: dict) -> float | None:
     return None
 
 
-def _outcome(raw: dict, now: float) -> tuple[str, dict]:
-    """What one eBay answer means: 'sold', 'unsold', 'running', 'live' or 'skip'."""
+def _outcome(raw: dict, now: float, sold_before: int | None = None) -> tuple[str, dict]:
+    """What one eBay answer means: 'sold', 'unsold', 'running', 'live' or 'skip'.
+
+    eBay's sold count on a fixed-price listing is for its whole life: a listing up for
+    years with copies left and eight sold has not just sold at today's price. So a
+    listing still up (not ended, not out of stock) is a sale only when its count has
+    risen since the last look (`sold_before`, seen.sold_qty); the first look only
+    remembers the count. Such a sale carries "standing": the listing is watched on."""
     end = raw.get("itemEndDate")
     end_ts = (datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()
               if end else None)
     options = raw.get("buyingOptions") or []
-    sold = sum(int(a.get("estimatedSoldQuantity") or 0)
-               for a in raw.get("estimatedAvailabilities") or [])
+    stock = raw.get("estimatedAvailabilities") or []
+    sold = sum(int(a.get("estimatedSoldQuantity") or 0) for a in stock)
     if "AUCTION" not in options:
         # An accepted offer hides the real price; a plain fixed price can't.
         if "FIXED_PRICE" not in options or "BEST_OFFER" in options:
             return "skip", {}
         over = end_ts is not None and end_ts <= now
         price, currency = _money(raw.get("price"))
-        if not sold:
-            return ("unsold" if over else "live"), {}
+        up = not over and not any(a.get("estimatedAvailabilityStatus") == "OUT_OF_STOCK" for a in stock)
+        more = None if sold_before is None else sold - sold_before
+        if up and not (more and more > 0):
+            return "live", {"sold_qty": sold}
+        if not sold or (more is not None and more <= 0):
+            return "unsold", {}   # ended or emptied with nothing bought since the last look
         if price is None or currency != "USD":
             return "skip", {}
         return "sold", {"price": price, "shipping": _shipping(raw), "bids": None,
                         "end_ts": end_ts if over else now, "kind": "bin",
-                        "image": (raw.get("image") or {}).get("imageUrl")}
+                        "image": (raw.get("image") or {}).get("imageUrl"),
+                        **({"standing": True, "sold_qty": sold} if up else {})}
     if end_ts is None or end_ts > now:
         return "running", {"end_ts": end_ts}
     price, currency = _money(raw.get("currentBidPrice") or raw.get("price"))
@@ -163,15 +174,15 @@ def collect(con, client: EbayClient | None = None, now: float | None = None) -> 
         except Exception as exc:   # leave it for the next run
             print(f"sales: {row['item_id']}: {exc}", file=sys.stderr)
             continue
-        kind, info = _outcome(raw, now) if raw else ("skip", {})
+        kind, info = _outcome(raw, now, row["sold_qty"]) if raw else ("skip", {})
         if kind == "running":   # now that the end is known it is asked again after it
             con.execute("UPDATE seen SET is_auction=1, end_ts=? WHERE item_id=?",
                         (info["end_ts"], row["item_id"]))
             con.commit()
             continue
         if kind == "live":   # a Buy It Now still for sale: look again another day
-            con.execute("UPDATE seen SET is_auction=0, checked_at=? WHERE item_id=?",
-                        (int(now), row["item_id"]))
+            con.execute("UPDATE seen SET is_auction=0, checked_at=?, sold_qty=? WHERE item_id=?",
+                        (int(now), info.get("sold_qty"), row["item_id"]))
             con.commit()
             continue
         if kind == "sold":
@@ -182,9 +193,39 @@ def collect(con, client: EbayClient | None = None, now: float | None = None) -> 
                 (row["item_id"], raw.get("title") or row["title"], info["price"],
                  shipping, info["bids"], int(info["end_ts"]), info["image"], info["kind"]))
             added += 1
+            if info.get("standing"):   # copies left: the next one bought is another sale
+                con.execute("UPDATE seen SET is_auction=0, checked_at=?, sold_qty=? WHERE item_id=?",
+                            (int(now), info["sold_qty"], row["item_id"]))
+                con.commit()
+                continue
         con.execute("UPDATE seen SET closed_at=? WHERE item_id=?", (int(now), row["item_id"]))
         con.commit()   # one at a time, so a dashboard button never waits on this loop
     return added
+
+
+def drop_standing(con, client: EbayClient | None = None, now: float | None = None) -> int:
+    """Take back the Buy It Now "sales" recorded on listings that are still up (older
+    versions read a lifetime sold count as a sale at today's price). Each is read on
+    eBay (read-only); one still up is removed from the ledger and watched again with
+    its count remembered. Auction sales are never touched. Returns how many."""
+    now = now or time.time()
+    client = client or EbayClient(con)
+    dropped = 0
+    for row in con.execute("SELECT item_id FROM sales WHERE kind='bin' ORDER BY item_id").fetchall():
+        try:
+            raw = client.item(row["item_id"])
+        except Exception as exc:
+            print(f"sales: {row['item_id']}: {exc}", file=sys.stderr)
+            continue
+        kind, info = _outcome(raw, now) if raw else ("skip", {})
+        if kind != "live":
+            continue   # ended, sold out or gone from eBay: the sale stands
+        con.execute("DELETE FROM sales WHERE item_id=?", (row["item_id"],))
+        con.execute("UPDATE seen SET closed_at=NULL, is_auction=0, checked_at=?, sold_qty=? WHERE item_id=?",
+                    (int(now), info.get("sold_qty"), row["item_id"]))
+        con.commit()
+        dropped += 1
+    return dropped
 
 
 @lru_cache(maxsize=TITLE_CACHE)   # a pure function of the title, asked for per pair
@@ -961,7 +1002,12 @@ def count(con, since: float = 0) -> int:
 
 
 def main() -> None:
+    """`python -m snipehunt.sales` records newly closed listings; `standing` takes back
+    the Buy It Now sales recorded on listings that are still up."""
     con = db.connect()
+    if sys.argv[1:] == ["standing"]:
+        print(f"{drop_standing(con)} standing listings taken back, {count(con)} sales on record")
+        return
     print(f"{collect(con)} sales added, {count(con)} on record")
 
 

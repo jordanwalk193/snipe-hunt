@@ -313,10 +313,11 @@ def test_the_same_card_number_and_year_match_even_when_the_titles_share_few_word
     assert sales.relevant(con, [listing("9", "2020 Bowman Draft BD-58")]) == []
 
 
-def fixed(price, sold=0, offers=False, end=None):
+def fixed(price, sold=0, offers=False, end=None, stock=None):
     raw = {"buyingOptions": ["FIXED_PRICE"] + (["BEST_OFFER"] if offers else []),
            "price": {"value": str(price), "currency": "USD"},
-           "estimatedAvailabilities": [{"estimatedSoldQuantity": sold}],
+           "estimatedAvailabilities": [{"estimatedSoldQuantity": sold,
+                                        **({"estimatedAvailabilityStatus": stock} if stock else {})}],
            "shippingOptions": [{"shippingCost": {"value": "0.99", "currency": "USD"}}]}
     if end:
         raw["itemEndDate"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(end))
@@ -519,3 +520,66 @@ def test_ledger_comps_hold_raw_against_raw_when_ebay_says_graded():
     slab = listing("9", "2021 Bowman Draft Chrome Jordan Walker #BDC-187 PSA 10")
     slab.condition_id = "2750"
     assert [c["item_id"] for c in sales.ledger_comps(con, slab)] == ["2"]
+
+
+def _gone_from_search(con, *ids):
+    for item_id in ids:
+        db.touch(con, item_id, f"2023 Topps Chrome Refractor #4{item_id}", False, None, 0.0, 20.0)
+    con.execute("UPDATE seen SET last_seen=?", (NOW - 4 * 3600,))
+
+
+def test_a_standing_listings_lifetime_sold_count_is_not_a_sale():
+    # a listing up for years with copies left: eBay's sold count is for its whole life
+    con = db.connect()
+    _gone_from_search(con, "1")
+    ebay = FakeEbay({"1": fixed(20.0, sold=8, stock="IN_STOCK")})
+    assert sales.collect(con, ebay, now=NOW) == 0
+    assert con.execute("SELECT count(*) FROM sales").fetchone()[0] == 0
+    row = con.execute("SELECT closed_at, sold_qty FROM seen").fetchone()
+    assert (row["closed_at"], row["sold_qty"]) == (None, 8)        # still watched, count remembered
+    assert sales.collect(con, ebay, now=NOW + 25 * 3600) == 0      # the same eight: nothing new
+
+
+def test_a_standing_listing_sells_when_its_count_rises_and_stays_watched():
+    con = db.connect()
+    _gone_from_search(con, "1")
+    ebay = FakeEbay({"1": fixed(20.0, sold=8, stock="IN_STOCK")})
+    sales.collect(con, ebay, now=NOW)
+    ebay.answers["1"] = fixed(18.0, sold=9, stock="IN_STOCK")
+    later = NOW + 25 * 3600
+    assert sales.collect(con, ebay, now=later) == 1
+    assert tuple(con.execute("SELECT price, kind, sold_at FROM sales").fetchone()) == (18.0, "bin", int(later))
+    row = con.execute("SELECT closed_at, sold_qty FROM seen").fetchone()
+    assert (row["closed_at"], row["sold_qty"]) == (None, 9)        # copies left: watched on
+    assert sales.collect(con, ebay, now=later + 25 * 3600) == 0
+
+
+def test_the_last_copy_selling_out_is_a_sale_and_a_shrunk_stock_is_not():
+    con = db.connect()
+    _gone_from_search(con, "1", "2", "3")
+    ebay = FakeEbay({"1": fixed(6.0, sold=1, stock="OUT_OF_STOCK"),      # one copy, bought
+                     "2": fixed(20.0, sold=8, stock="IN_STOCK"),
+                     "3": fixed(20.0, sold=8, stock="IN_STOCK")})
+    assert sales.collect(con, ebay, now=NOW) == 1
+    ebay.answers["2"] = fixed(20.0, sold=9, stock="OUT_OF_STOCK")        # the last one went
+    ebay.answers["3"] = fixed(20.0, sold=8, end=NOW + 3600)              # ended, none bought since
+    assert sales.collect(con, ebay, now=NOW + 25 * 3600) == 1
+    assert sorted(r[0] for r in con.execute("SELECT item_id FROM sales")) == ["1", "2"]
+    assert con.execute("SELECT count(*) FROM seen WHERE closed_at IS NULL").fetchone()[0] == 0
+
+
+def test_standing_sales_already_on_record_are_taken_back_and_watched_again():
+    con = db.connect()
+    _gone_from_search(con, "1", "2", "3")
+    for item_id, kind in (("1", "bin"), ("2", "bin"), ("3", "auction")):
+        con.execute("INSERT INTO sales (item_id, title, price, shipping, sold_at, kind) "
+                    "VALUES (?,?,?,?,?,?)", (item_id, "t", 20.0, 0.0, int(NOW - 86400), kind))
+    con.execute("UPDATE seen SET closed_at=?", (int(NOW - 86400),))
+    ebay = FakeEbay({"1": fixed(20.0, sold=8, stock="IN_STOCK"),         # still up: never a sale
+                     "2": fixed(20.0, sold=1, stock="OUT_OF_STOCK")})    # really sold
+    assert sales.drop_standing(con, ebay, now=NOW) == 1
+    assert ebay.asked == ["1", "2"]                                      # auction closes are real
+    assert sorted(r[0] for r in con.execute("SELECT item_id FROM sales")) == ["2", "3"]
+    row = con.execute("SELECT closed_at, sold_qty FROM seen WHERE item_id='1'").fetchone()
+    assert (row["closed_at"], row["sold_qty"]) == (None, 8)
+    assert sales.drop_standing(con, ebay, now=NOW) == 0

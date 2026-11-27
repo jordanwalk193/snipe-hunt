@@ -1,7 +1,7 @@
 import json
 from datetime import datetime, timedelta
 
-from snipehunt import config, db, jackpot, notify, snapshot
+from snipehunt import config, db, jackpot, notify, profile, snapshot
 
 NOW = datetime.now(config.TZ)
 
@@ -186,3 +186,42 @@ def test_a_critical_push_and_the_event_reach_home_assistant(monkeypatch):
     assert posts[-1][0] == "http://ha.example.invalid:8123/api/events/snipe_hunt_jackpot"
     monkeypatch.setattr(requests, "post", lambda url, **kw: (_ for _ in ()).throw(OSError("down")))
     notify.fire_event("snipe_hunt_jackpot", {})        # never raises
+
+
+def _named_sale(con, item, title, total, days_ago):
+    con.execute("INSERT INTO sales (item_id, title, price, shipping, bids, sold_at, kind) VALUES (?,?,?,?,?,?,?)",
+                (item, title, total, 0.0, None, NOW.timestamp() - days_ago * 86400, "bin"))
+
+
+def test_the_ledger_lane_needs_the_card_number_on_the_listing_and_on_its_sales():
+    # titles with no card number matched two sales with none either, and a cheap paper
+    # card rang as a jackpot: nobody looks at the photo in this lane
+    con = db.connect()
+    who = profile.get().player
+    _named_sale(con, "s1", f"{who} 2020 Bowman Draft 1st Bowman", 20.0, 24)
+    _named_sale(con, "s2", f"2020 Bowman Draft {who} 1st Bowman card", 21.0, 59)
+    db.touch(con, "900", f"2020 Bowman Draft - {who} 1st Bowman", False, None, 1.0, 2.0, "a")
+    db.touch(con, "901", f"2020 Bowman Draft {who} #BD5 1st bowman", False, None, 1.0, 2.5, "b")   # mistyped
+    con.commit()
+    assert jackpot.scan(con, set(), NOW, rows=[]) == []
+
+
+def test_only_sales_naming_the_same_number_price_a_ledger_jackpot_the_lower_of_two():
+    con = db.connect()
+    who = profile.get().player
+    _named_sale(con, "s1", f"2020 Bowman Draft {who} #BD-57 1st Bowman", 30.0, 5)
+    _named_sale(con, "s2", f"2020 Bowman Draft {who} 1st Bowman BD-57", 34.0, 9)
+    db.touch(con, "900", f"2020 Bowman Draft {who} 1st Bowman #BD-57", False, None, 1.0, 3.0, "a")
+    con.commit()
+    found = jackpot.scan(con, set(), NOW, rows=[])
+    assert [(p["item_id"], p["value"], p["comps"]) for p in found] == [("900", 30.0, 2)]
+
+
+def test_a_listings_own_sale_never_prices_it():
+    con = db.connect()
+    title = f"2020 Bowman Draft {profile.get().player} 1st Bowman #BD-57"
+    _named_sale(con, "900", title, 30.0, 5)      # this very listing, recorded sold while still up
+    _named_sale(con, "s2", title, 34.0, 9)
+    db.touch(con, "900", title, False, None, 1.0, 3.0, "a")
+    con.commit()
+    assert jackpot.scan(con, set(), NOW, rows=[]) == []     # one sale left: not enough

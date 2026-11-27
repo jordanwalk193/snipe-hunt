@@ -182,14 +182,25 @@ def alert(con, picks: list[dict], now: datetime | None = None, send: bool = True
 
 
 # ------------------------------------------------------------------ ledger jackpots
-def _ledger_value(group: dict, now: float) -> tuple[float, int] | None:
-    """The going rate of one ledger card (score.thin_comps), when it has enough fresh sales."""
+def _ledger_value(group: dict, now: float, title: str | None = None,
+                  item_id: str | None = None) -> tuple[float, int] | None:
+    """The going rate of one ledger card (score.thin_comps), when it has enough fresh sales.
+
+    Nobody looks at the photo in this lane, so for a listing (`title`) it is wary: never
+    the listing's own sale, only sales that print the same card number as the title (a
+    title with no number, or a mistyped one, matches by its words alone and prices
+    nothing), and with exactly two sales the lower of them."""
     from . import score   # score imports a lot; kept local
-    comps = [{"total": sales.delivered(s["price"], s["shipping"]), "sold_at": s["sold_at"]}
-             for s in group["sales"]]
+    comps = [{"title": s.get("title") or "", "total": sales.delivered(s["price"], s["shipping"]),
+              "sold_at": s["sold_at"]}
+             for s in group["sales"] if not item_id or s.get("item_id") != item_id]
+    if title is not None:
+        comps = [c for c in comps if sales._number_match(title, c["title"]) is True]
     thin = score.thin_comps(comps, now)
     if not thin or thin["n"] < LEDGER_MIN_SALES or thin["stale"]:
         return None
+    if title is not None and thin["n"] == 2:
+        return round(min(c["total"] for c in comps), 2), 2
     return thin["value"], thin["n"]
 
 
@@ -230,7 +241,7 @@ def scan(con, skip: set[str], now: datetime | None = None, gs: list[dict] | None
         if cost <= 0:
             continue
         g = ledger.find(gs, title)
-        got = _ledger_value(g, ts) if g else None
+        got = _ledger_value(g, ts, title, r["item_id"]) if g else None
         if not got or got[0] < MIN_VALUE or cost > got[0] * SHARE_SALES:
             continue
         value, n = got

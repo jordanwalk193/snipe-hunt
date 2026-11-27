@@ -7,6 +7,18 @@ appear in any release; renaming or removing one needs a new API version.
 ## Unreleased
 
 ### Fixed
+- **A listing that is still up has not just sold.** eBay's sold count on a Buy It
+  Now is for the listing's whole life, so a listing up for years with copies left
+  was recorded as a fresh sale at today's asking price, and cheap copies of the
+  card then looked like steals. A listing still in stock is now a sale only when
+  its count rises between two looks (`seen.sold_qty`; the first look only
+  remembers it), and it stays watched. `python -m snipehunt.sales standing`
+  re-reads the Buy It Now sales already on record and takes back the ones whose
+  listing is still up.
+- **Ledger jackpots need the card number.** The no-Claude jackpot lane priced a
+  listing from any sales its title words matched. It now uses only sales that
+  print the same card number as the listing (none, or a mistyped one, prices
+  nothing), never the listing's own sale, and the lower sale when there are two.
 - **Slabs from smaller graders are slabs.** GMA, PGI, TAG, HGA, CSG, AGS, ISA and
   KSA grades were missed, so those slabs counted as raw cards and priced the raw
   card at several times its going rate. Each is now its own grade

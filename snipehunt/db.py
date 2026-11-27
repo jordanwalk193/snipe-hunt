@@ -127,7 +127,9 @@ SEEN_ADDED = {"is_auction": "INTEGER", "end_ts": "INTEGER", "shipping": "REAL",
               "checked_at": "INTEGER", "tracked": "INTEGER",
               # an auction's bid count from the latest search, and when bids.py last
               # read the bid itself between searches
-              "bids": "INTEGER", "bid_at": "INTEGER"}
+              "bids": "INTEGER", "bid_at": "INTEGER",
+              # a fixed-price listing's lifetime sold count at the last look (sales._outcome)
+              "sold_qty": "INTEGER"}
 UNTRACKED_KEEP_DAYS = 30   # team mode forgets passed-over listings after this
 # Added to `sales`: the photo, then whether it was an auction or a fixed-price sale,
 # then where the price came from: ebay (the bot looked it up), gixen or won (an
