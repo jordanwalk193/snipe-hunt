@@ -455,7 +455,7 @@ def snapshot(con=None, now: datetime | None = None) -> dict:
     if not cfg["show_ip_autos"]:
         picks = [p for p in picks if not p.get("ip_auto")]
     gix = None
-    if cfg["gixen_enabled"] and config.get("GIXEN_USER"):
+    if cfg["gixen_enabled"] and gixen.account():
         sniped, problem, read_at = gixen.snipes(con)
         by_item = {s["item_id"]: s for s in sniped}
         for p in picks:   # lets every pick list show which ones are covered
@@ -515,7 +515,7 @@ def snapshot(con=None, now: datetime | None = None) -> dict:
         "gixen": gix,
         # Whether this bot has a Gixen account at all: without one the dashboard
         # leaves the snipe panels out instead of asking to turn Gixen on.
-        "gixen_account": bool(config.get("GIXEN_USER")),
+        "gixen_account": gixen.account(),
         # $20+ cards at a sliver of their value, the best first (also flagged in picks)
         "jackpots": [_slim(p) for p in jackpots],
         "ip_autos": [_slim(p) for p in ip_autos[:MAX_PICKS]],   # signed in person or by mail

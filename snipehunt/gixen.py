@@ -18,6 +18,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import requests
 
@@ -85,11 +86,25 @@ def _session_path():
     return config.ensure_state_dir() / SESSION_FILE
 
 
-def _load_session() -> requests.Session:
+def borrowed() -> str | None:
+    """Another bot's session file on the same Gixen account (GIXEN_SESSION_FROM).
+
+    Gixen allows one session per account, so a second bot that logged in itself
+    would sign the first one out. It reads with the first bot's cookie instead.
+    """
+    return config.get("GIXEN_SESSION_FROM") or None
+
+
+def account() -> bool:
+    """Can this bot read a Gixen snipe list: its own login, or a borrowed session."""
+    return bool(config.get("GIXEN_USER") or borrowed())
+
+
+def _load_session(path=None) -> requests.Session:
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (snipe-hunt; read-only)"
     try:
-        for name, value in json.loads(_session_path().read_text()).items():
+        for name, value in json.loads((path or _session_path()).read_text()).items():
             session.cookies.set(name, value, domain="www.gixen.com")
     except (OSError, ValueError):
         pass
@@ -108,8 +123,35 @@ def _page(session: requests.Session) -> str:
     return resp.text if resp.status_code == 200 else ""
 
 
+def mine(con, snipes: list[dict]) -> list[dict]:
+    """On a shared account, this hunt's snipes only: a listing this bot's searches
+    found, or a title that names what it hunts. The other bot's snipes would
+    otherwise all read as "not the player" and each send a phone alert."""
+    from . import profile, snipecheck   # snipecheck reads gixen; kept local
+    ids = [s["item_id"] for s in snipes]
+    found = {r[0] for r in con.execute(
+        f"SELECT item_id FROM seen WHERE item_id IN ({','.join('?' * len(ids))})", ids)
+        } if ids else set()
+    who = profile.get()
+    return [s for s in snipes if s["item_id"] in found
+            or who.match(snipecheck.clean(s["title"]))[0] != "no"]
+
+
+def _fetch_borrowed(con) -> list[dict]:
+    """Read with the other bot's session. Never log in and never write its file:
+    when it is signed out, the other bot signs back in on its own schedule."""
+    session = _load_session(Path(borrowed() or ""))
+    page = _page(session) if session.cookies else ""
+    if not _signed_in(page):
+        raise GixenError("The other bot's Gixen session is signed out; this one reads "
+                         "again once that bot signs back in")
+    return mine(con, parse(page))
+
+
 def fetch(con, allow_login: bool = True) -> list[dict]:
     """Read the snipe list, reusing the saved session when it still works."""
+    if borrowed():
+        return _fetch_borrowed(con)
     user, password = config.require("GIXEN_USER", "GIXEN_PASS")
     session = _load_session()
     page = _page(session) if session.cookies else ""

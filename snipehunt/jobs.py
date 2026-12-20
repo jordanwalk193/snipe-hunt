@@ -220,7 +220,7 @@ def team_shortlist(con, listings: list, moves: list[dict], dry_run: bool = False
 
 def _gixen_list(con) -> list[dict]:
     """The Gixen snipe list (a cached read), or nothing when Gixen is off."""
-    if not (settings.load(con)["gixen_enabled"] and config.get("GIXEN_USER")):
+    if not (settings.load(con)["gixen_enabled"] and gixen.account()):
         return []
     return gixen.snipes(con)[0]
 
