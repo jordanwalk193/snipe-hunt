@@ -1,9 +1,19 @@
 import time
 
+import pytest
+
 from snipehunt import config, db, sales, score
 from snipehunt.ebay_search import Listing
 
 NOW = 1_800_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def seen_at_now(monkeypatch):
+    """db.touch stamps rows with the real clock; these tests run at NOW. Without this a
+    Buy It Now "seen" today drifts into the gone-from-search window as the real date
+    nears NOW, and gets asked about (failed from 2026-12-20 on)."""
+    monkeypatch.setattr(db.time, "time", lambda: NOW)
 
 
 class FakeEbay:
